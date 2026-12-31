@@ -1,36 +1,61 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Billora
 
-## Getting Started
+Invoices written by your Claude, paid by your clients.
 
-First, run the development server:
+Billora is an invoicing app with **no AI inside**. Your Claude (Desktop, claude.ai or Claude Code) connects to it over MCP, writes the invoice, and sends it into Billora. Billora stores it, lets you edit it, gives your client a link to view and pay it by UPI, and tracks Draft → Sent → Viewed → Paid.
+
+## Run it locally
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open http://localhost:3000 and sign up. With no `DATABASE_URL`, an embedded Postgres (PGlite) is created in `./.data`, so there's nothing else to set up.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Environment variables
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Variable | Needed | What it does |
+|---|---|---|
+| `DATABASE_URL` | In production | Postgres connection string (Neon, Supabase…). Tables are created automatically on first request. |
+| `SESSION_SECRET` | In production | Long random string used to sign login cookies. |
+| `APP_URL` | Optional | Public address, e.g. `https://billora.vercel.app`. Used in links. Detected from the request if unset. |
 
-## Learn More
+## Deploy to Vercel
 
-To learn more about Next.js, take a look at the following resources:
+1. Create a free Postgres database on [Neon](https://neon.tech) and copy its connection string.
+2. Push this folder to GitHub and import it in Vercel.
+3. Add `DATABASE_URL` and `SESSION_SECRET` in Vercel → Project → Settings → Environment Variables.
+4. Deploy.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Connect Claude
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Each user gets a private token, shown on the **Connect to Claude** page.
 
-## Deploy on Vercel
+**Claude Desktop / claude.ai**: Settings → Connectors → Add custom connector → paste
+`https://YOUR-APP/api/mcp/<token>`
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+**Claude Code**:
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+claude mcp add --transport http --scope user billora https://YOUR-APP/api/mcp --header "Authorization: Bearer <token>"
+```
+
+## MCP tools
+
+| Tool | What it does |
+|---|---|
+| `create_invoice` | Create a draft invoice from client details and line items |
+| `list_invoices` | List invoices, filtered by status (draft, unpaid, overdue, paid…) |
+| `get_invoice` | Full details of one invoice |
+| `update_invoice` | Change client details, items, tax, dates or notes |
+| `send_invoice` | Mark as sent and get the client link |
+| `mark_invoice_paid` | Record a payment |
+| `list_clients` | Past clients, so Claude can reuse their details |
+
+## How it's built
+
+- Next.js (App Router) on Vercel. Pages, API and the MCP server are one deployment.
+- MCP server: `src/app/api/mcp/[[...token]]/route.ts`, using the official `@modelcontextprotocol/sdk` in stateless Streamable HTTP mode.
+- Data: `src/lib/db.ts` (Postgres or PGlite) and `src/lib/invoices.ts` (invoice logic shared by the UI and MCP).
+- Payments: UPI QR codes built from the user's UPI ID (`upi://pay?...`). No payment gateway and no fees.
