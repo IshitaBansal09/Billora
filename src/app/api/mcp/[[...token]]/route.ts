@@ -1,8 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { getUserByMcpToken, type User } from "@/lib/auth";
-import { query } from "@/lib/db";
+import { getUserByMcpToken, touchMcp, type User } from "@/lib/auth";
 import {
   createInvoice,
   displayStatus,
@@ -231,7 +230,7 @@ async function handle(req: Request, ctx: RouteContext<"/api/mcp/[[...token]]">) 
       { status: 401 },
     );
   }
-  await query("UPDATE users SET last_mcp_call_at = now() WHERE id = $1", [user.id]);
+  await touchMcp(user.id);
 
   const server = buildServer(user, originOf(req));
   const transport = new WebStandardStreamableHTTPServerTransport({

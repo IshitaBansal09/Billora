@@ -3,7 +3,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { SignJWT, jwtVerify } from "jose";
 import bcrypt from "bcryptjs";
-import { newId, query, queryOne } from "./db";
+import { newId, users, type UserDoc } from "./db";
 
 export type User = {
   id: string;
@@ -21,8 +21,24 @@ export type User = {
 };
 
 const COOKIE = "billora_session";
-const USER_COLUMNS =
-  "id, email, business_name, address, gstin, upi_id, bank_details, invoice_prefix, default_tax, default_due_days, mcp_token, last_mcp_call_at";
+
+function toUser(doc: UserDoc | null): User | null {
+  if (!doc) return null;
+  return {
+    id: doc._id,
+    email: doc.email,
+    business_name: doc.business_name,
+    address: doc.address,
+    gstin: doc.gstin,
+    upi_id: doc.upi_id,
+    bank_details: doc.bank_details,
+    invoice_prefix: doc.invoice_prefix,
+    default_tax: doc.default_tax,
+    default_due_days: doc.default_due_days,
+    mcp_token: doc.mcp_token,
+    last_mcp_call_at: doc.last_mcp_call_at,
+  };
+}
 
 function secret() {
   const s = process.env.SESSION_SECRET;
@@ -34,31 +50,63 @@ export function newMcpToken() {
   return newId("bl_") + newId();
 }
 
+export async function emailTaken(email: string) {
+  return Boolean(await (await users()).findOne({ email: email.toLowerCase().trim() }, { projection: { _id: 1 } }));
+}
+
 export async function createUser(email: string, password: string, businessName: string): Promise<User> {
-  const id = newId("u_");
-  await query(
-    "INSERT INTO users (id, email, password_hash, business_name, mcp_token) VALUES ($1, $2, $3, $4, $5)",
-    [id, email.toLowerCase().trim(), await bcrypt.hash(password, 10), businessName.trim(), newMcpToken()],
-  );
-  return (await getUserById(id))!;
+  const doc: UserDoc = {
+    _id: newId("u_"),
+    email: email.toLowerCase().trim(),
+    password_hash: await bcrypt.hash(password, 10),
+    business_name: businessName.trim(),
+    address: "",
+    gstin: "",
+    upi_id: "",
+    bank_details: "",
+    invoice_prefix: "INV-",
+    next_invoice_seq: 1,
+    default_tax: 18,
+    default_due_days: 15,
+    mcp_token: newMcpToken(),
+    last_mcp_call_at: null,
+    created_at: new Date(),
+  };
+  await (await users()).insertOne(doc);
+  return toUser(doc)!;
 }
 
 export async function verifyLogin(email: string, password: string): Promise<User | null> {
-  const row = await queryOne<{ id: string; password_hash: string }>(
-    "SELECT id, password_hash FROM users WHERE email = $1",
-    [email.toLowerCase().trim()],
-  );
-  if (!row || !(await bcrypt.compare(password, row.password_hash))) return null;
-  return getUserById(row.id);
+  const doc = await (await users()).findOne({ email: email.toLowerCase().trim() });
+  if (!doc || !(await bcrypt.compare(password, doc.password_hash))) return null;
+  return toUser(doc);
 }
 
 export async function getUserById(id: string) {
-  return queryOne<User>(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [id]);
+  return toUser(await (await users()).findOne({ _id: id }));
 }
 
 export async function getUserByMcpToken(token: string) {
   if (!token) return null;
-  return queryOne<User>(`SELECT ${USER_COLUMNS} FROM users WHERE mcp_token = $1`, [token]);
+  return toUser(await (await users()).findOne({ mcp_token: token }));
+}
+
+export type SettingsInput = Pick<
+  UserDoc,
+  "business_name" | "address" | "gstin" | "upi_id" | "bank_details" | "invoice_prefix" | "default_tax" | "default_due_days"
+>;
+
+export async function updateSettings(userId: string, s: SettingsInput) {
+  await (await users()).updateOne({ _id: userId }, { $set: s });
+}
+
+/** Issue a new MCP token: the old link and command stop working. */
+export async function rotateMcpToken(userId: string) {
+  await (await users()).updateOne({ _id: userId }, { $set: { mcp_token: newMcpToken(), last_mcp_call_at: null } });
+}
+
+export async function touchMcp(userId: string) {
+  await (await users()).updateOne({ _id: userId }, { $set: { last_mcp_call_at: new Date() } });
 }
 
 export async function startSession(userId: string) {

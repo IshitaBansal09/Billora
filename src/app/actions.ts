@@ -4,13 +4,14 @@ import { redirect } from "next/navigation";
 import { refresh, revalidatePath } from "next/cache";
 import {
   createUser,
+  emailTaken,
   endSession,
-  newMcpToken,
   requireUser,
+  rotateMcpToken,
   startSession,
+  updateSettings,
   verifyLogin,
 } from "@/lib/auth";
-import { query, queryOne } from "@/lib/db";
 import {
   createInvoice,
   deleteInvoice,
@@ -33,7 +34,7 @@ export async function signUp(_: FormState, form: FormData): Promise<FormState> {
   if (!business) return { error: "Enter your name or business name. It appears on your invoices." };
   if (!/^\S+@\S+\.\S+$/.test(email)) return { error: "Enter a valid email address." };
   if (password.length < 8) return { error: "Use a password with at least 8 characters." };
-  if (await queryOne("SELECT 1 FROM users WHERE email = $1", [email.toLowerCase()])) {
+  if (await emailTaken(email)) {
     return { error: "An account with this email already exists. Log in instead." };
   }
   const user = await createUser(email, password, business);
@@ -64,18 +65,23 @@ export async function saveSettings(_: FormState, form: FormData): Promise<FormSt
   }
   if (!Number.isFinite(tax) || tax < 0 || tax > 100) return { error: "Default tax should be between 0 and 100." };
   if (!Number.isInteger(due) || due < 0 || due > 365) return { error: "Payment terms should be 0 to 365 days." };
-  await query(
-    `UPDATE users SET business_name=$2, address=$3, gstin=$4, upi_id=$5, bank_details=$6,
-       invoice_prefix=$7, default_tax=$8, default_due_days=$9 WHERE id=$1`,
-    [user.id, s("business_name"), s("address"), s("gstin").toUpperCase(), s("upi_id"), s("bank_details"), s("invoice_prefix") || "INV-", tax, due],
-  );
+  await updateSettings(user.id, {
+    business_name: s("business_name"),
+    address: s("address"),
+    gstin: s("gstin").toUpperCase(),
+    upi_id: s("upi_id"),
+    bank_details: s("bank_details"),
+    invoice_prefix: s("invoice_prefix") || "INV-",
+    default_tax: tax,
+    default_due_days: due,
+  });
   refresh();
   return { ok: "Settings saved." };
 }
 
 export async function regenerateToken() {
   const user = await requireUser();
-  await query("UPDATE users SET mcp_token = $2, last_mcp_call_at = NULL WHERE id = $1", [user.id, newMcpToken()]);
+  await rotateMcpToken(user.id);
   refresh();
 }
 

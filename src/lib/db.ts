@@ -1,135 +1,101 @@
 import "server-only";
+import { MongoClient, type Collection, type Db } from "mongodb";
 
 /**
- * Tiny database layer.
- * - Production (Vercel): set DATABASE_URL to a Postgres database (Neon, Supabase…).
- * - Local development: with no DATABASE_URL, an embedded Postgres (PGlite) is
- *   stored in ./.data so you can run the app without any setup.
+ * MongoDB connection (MongoDB Atlas in production).
+ * Set MONGODB_URI, and optionally MONGODB_DB (defaults to "billora").
+ * The client is cached on globalThis so serverless functions and dev reloads reuse one connection.
  */
 
-type Row = Record<string, unknown>;
-type Runner = (text: string, params?: unknown[]) => Promise<Row[]>;
+export type UserDoc = {
+  _id: string;
+  email: string;
+  password_hash: string;
+  business_name: string;
+  address: string;
+  gstin: string;
+  upi_id: string;
+  bank_details: string;
+  invoice_prefix: string;
+  next_invoice_seq: number;
+  default_tax: number;
+  default_due_days: number;
+  mcp_token: string;
+  last_mcp_call_at: Date | null;
+  created_at: Date;
+};
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS users (
-  id              TEXT PRIMARY KEY,
-  email           TEXT NOT NULL UNIQUE,
-  password_hash   TEXT NOT NULL,
-  business_name   TEXT NOT NULL DEFAULT '',
-  address         TEXT NOT NULL DEFAULT '',
-  gstin           TEXT NOT NULL DEFAULT '',
-  upi_id          TEXT NOT NULL DEFAULT '',
-  bank_details    TEXT NOT NULL DEFAULT '',
-  invoice_prefix  TEXT NOT NULL DEFAULT 'INV-',
-  next_invoice_seq INTEGER NOT NULL DEFAULT 1,
-  default_tax     DOUBLE PRECISION NOT NULL DEFAULT 18,
-  default_due_days INTEGER NOT NULL DEFAULT 15,
-  mcp_token       TEXT NOT NULL UNIQUE,
-  last_mcp_call_at TIMESTAMPTZ,
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-);
+export type LineItemDoc = { description: string; quantity: number; rate: number };
+export type EventDoc = { id: string; kind: string; detail: string; created_at: Date };
 
-CREATE TABLE IF NOT EXISTS invoices (
-  id              TEXT PRIMARY KEY,
-  user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  number          TEXT NOT NULL,
-  public_id       TEXT NOT NULL UNIQUE,
-  status          TEXT NOT NULL DEFAULT 'draft',
-  client_name     TEXT NOT NULL DEFAULT '',
-  client_email    TEXT NOT NULL DEFAULT '',
-  client_address  TEXT NOT NULL DEFAULT '',
-  client_gstin    TEXT NOT NULL DEFAULT '',
-  issue_date      TEXT NOT NULL,
-  due_date        TEXT NOT NULL,
-  tax_percent     DOUBLE PRECISION NOT NULL DEFAULT 0,
-  discount        DOUBLE PRECISION NOT NULL DEFAULT 0,
-  notes           TEXT NOT NULL DEFAULT '',
-  created_via     TEXT NOT NULL DEFAULT 'manual',
-  sent_at         TIMESTAMPTZ,
-  viewed_at       TIMESTAMPTZ,
-  client_paid_at  TIMESTAMPTZ,
-  paid_at         TIMESTAMPTZ,
-  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS invoices_user_idx ON invoices(user_id, created_at DESC);
+export type InvoiceDoc = {
+  _id: string;
+  user_id: string;
+  number: string;
+  public_id: string;
+  status: "draft" | "sent" | "viewed" | "paid";
+  client_name: string;
+  client_email: string;
+  client_address: string;
+  client_gstin: string;
+  issue_date: string; // YYYY-MM-DD, kept as text so it never shifts across time zones
+  due_date: string;
+  tax_percent: number;
+  discount: number;
+  notes: string;
+  created_via: "claude" | "manual";
+  items: LineItemDoc[];
+  events: EventDoc[];
+  sent_at: Date | null;
+  viewed_at: Date | null;
+  client_paid_at: Date | null;
+  paid_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+};
 
-CREATE TABLE IF NOT EXISTS line_items (
-  id          TEXT PRIMARY KEY,
-  invoice_id  TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
-  position    INTEGER NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  quantity    DOUBLE PRECISION NOT NULL DEFAULT 1,
-  rate        DOUBLE PRECISION NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS line_items_invoice_idx ON line_items(invoice_id, position);
+type State = { client: MongoClient; ready: Promise<Db> };
+const g = globalThis as unknown as { __billoraMongo?: State };
 
-CREATE TABLE IF NOT EXISTS invoice_events (
-  id          TEXT PRIMARY KEY,
-  invoice_id  TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
-  kind        TEXT NOT NULL,
-  detail      TEXT NOT NULL DEFAULT '',
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS invoice_events_invoice_idx ON invoice_events(invoice_id, created_at);
-`;
-
-type DbState = { run: Runner; ready: Promise<void> };
-const g = globalThis as unknown as { __billoraDb?: DbState };
-
-async function createRunner(): Promise<Runner> {
-  const url = process.env.DATABASE_URL;
-  if (url) {
-    const { Pool } = await import("pg");
-    const pool = new Pool({
-      connectionString: url,
-      max: 5,
-      ssl: url.includes("localhost") ? undefined : { rejectUnauthorized: false },
-    });
-    return async (text, params = []) => (await pool.query(text, params)).rows as Row[];
+function state(): State {
+  if (g.__billoraMongo) return g.__billoraMongo;
+  const uri = process.env.MONGODB_URI;
+  if (!uri) {
+    throw new Error(
+      "MONGODB_URI is not set. Add your MongoDB Atlas connection string to .env.local (locally) or your host's environment variables.",
+    );
   }
-  if (process.env.NODE_ENV === "production" && !process.env.ALLOW_LOCAL_DB) {
-    throw new Error("DATABASE_URL is not set. Add your Postgres connection string in your host's environment variables.");
-  }
-  const { PGlite } = await import("@electric-sql/pglite");
-  const { mkdirSync } = await import("node:fs");
-  mkdirSync("./.data", { recursive: true });
-  const db = new PGlite("./.data/pglite");
-  return async (text, params = []) => (await db.query(text, params)).rows as Row[];
+  const client = new MongoClient(uri, { maxPoolSize: 5, appName: "billora" });
+  const ready = (async () => {
+    await client.connect();
+    const db = client.db(process.env.MONGODB_DB || "billora");
+    await Promise.all([
+      db.collection("users").createIndex({ email: 1 }, { unique: true }),
+      db.collection("users").createIndex({ mcp_token: 1 }, { unique: true }),
+      db.collection("invoices").createIndex({ public_id: 1 }, { unique: true }),
+      db.collection("invoices").createIndex({ user_id: 1, created_at: -1 }),
+    ]);
+    return db;
+  })();
+  // If connecting fails (wrong password, IP not allowed), try again on the next request.
+  ready.catch(() => {
+    g.__billoraMongo = undefined;
+    client.close().catch(() => {});
+  });
+  g.__billoraMongo = { client, ready };
+  return g.__billoraMongo;
 }
 
-function state(): DbState {
-  if (!g.__billoraDb) {
-    let run: Runner | null = null;
-    const ready = (async () => {
-      run = await createRunner();
-      // Split on semicolons: pg's extended protocol only takes one statement per query.
-      for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) {
-        await run(stmt);
-      }
-    })();
-    // If setup fails (e.g. database unreachable), try again on the next request.
-    ready.catch(() => {
-      g.__billoraDb = undefined;
-    });
-    g.__billoraDb = {
-      ready,
-      run: async (text, params) => {
-        await ready;
-        return run!(text, params);
-      },
-    };
-  }
-  return g.__billoraDb;
+async function db() {
+  return state().ready;
 }
 
-export async function query<T = Row>(text: string, params: unknown[] = []): Promise<T[]> {
-  return (await state().run(text, params)) as T[];
+export async function users(): Promise<Collection<UserDoc>> {
+  return (await db()).collection<UserDoc>("users");
 }
 
-export async function queryOne<T = Row>(text: string, params: unknown[] = []): Promise<T | null> {
-  const rows = await query<T>(text, params);
-  return rows[0] ?? null;
+export async function invoices(): Promise<Collection<InvoiceDoc>> {
+  return (await db()).collection<InvoiceDoc>("invoices");
 }
 
 export function newId(prefix = ""): string {
